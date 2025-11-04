@@ -52,6 +52,11 @@ type OcrPage = {
   blob: Blob; // PNG for OCR uploads
 };
 
+// -- [START] Helpers to combine lines into groups --
+type XY = [number, number];
+type XYXY = [number, number, number, number];
+// -- [END] Helpers to combine lines into groups --
+
 const TYPE_COLORS: Record<string, string> = {
   title: "#2563eb", // blue
   header: "#2563eb",
@@ -66,11 +71,11 @@ const FONT_STACKS: Record<string, string> = {
   system:
     "ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial",
   inter:
-    "Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial",
+    "var(--font-inter), ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial",
   atkinson:
-    '"Atkinson Hyperlegible", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial',
+    "var(--font-atkinson), ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial",
   openSans:
-    '"Open Sans", ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial',
+    "var(--font-open-sans), ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial",
 };
 
 const FREE_PAGE_LIMIT = Number(process.env.NEXT_PUBLIC_FREE_PAGE_LIMIT || 3);
@@ -82,6 +87,68 @@ function chunk<T>(arr: T[], n: number) {
   for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
   return out;
 }
+
+// -- [START] Helper functions to group texts --
+function quadToXYXY(quad: XY[]): XYXY {
+  const xs = quad.map((p) => p[0]);
+  const ys = quad.map((p) => p[1]);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+function mergeXYXY(a: XYXY, b: XYXY): XYXY {
+  return [
+    Math.min(a[0], b[0]),
+    Math.min(a[1], b[1]),
+    Math.max(a[2], b[2]),
+    Math.max(a[3], b[3]),
+  ];
+}
+function padXYXY(
+  [x1, y1, x2, y2]: XYXY,
+  pad: number,
+  w: number,
+  h: number
+): XYXY {
+  return [
+    Math.max(0, x1 - pad),
+    Math.max(0, y1 - pad),
+    Math.min(w, x2 + pad),
+    Math.min(h, y2 + pad),
+  ];
+}
+function xyxyToXYWH([x1, y1, x2, y2]: XYXY) {
+  return { x: x1, y: y1, w: Math.max(0, x2 - x1), h: Math.max(0, y2 - y1) };
+}
+// -- [END] Helper functions to group texts --
+
+// -- [START] Helper functions to organize 'Accessible texts'
+function minYOfQuad(quad: { x: number; y: number }[]) {
+  return Math.min(...quad.map((p) => p.y));
+}
+function minXOfQuad(quad: { x: number; y: number }[]) {
+  return Math.min(...quad.map((p) => p.x));
+}
+function blockTop(b: OcrBlock): number {
+  if (b.lines?.length) {
+    const ys = b.lines
+      .filter((l) => l.box?.length)
+      .map((l) => minYOfQuad(l.box));
+    if (ys.length) return Math.min(...ys);
+  }
+  // fallback: bbox [x1,y1,x2,y2]
+  if (Array.isArray(b.bbox) && b.bbox.length === 4) return b.bbox[1];
+  return Number.POSITIVE_INFINITY;
+}
+function blockLeft(b: OcrBlock): number {
+  if (b.lines?.length) {
+    const xs = b.lines
+      .filter((l) => l.box?.length)
+      .map((l) => minXOfQuad(l.box));
+    if (xs.length) return Math.min(...xs);
+  }
+  if (Array.isArray(b.bbox) && b.bbox.length === 4) return b.bbox[0];
+  return Number.POSITIVE_INFINITY;
+}
+// -- [END] Helper functions to organize 'Accessible texts'
 
 export default function Home() {
   // ---------- App State ----------
@@ -283,33 +350,159 @@ export default function Home() {
     [style.fontFamily]
   );
 
-  // TEST
-  const polys = useMemo(() => {
+  // -- [START] Grouping lines --
+  const rects = useMemo(() => {
     const src = currentOcr;
-    if (!src) return [];
-    // Prefer blocks.lines (typed) if present, else fallback to lines
-    const lineItems =
-      // @ts-ignore – tolerate missing blocks in older responses
-      src.blocks?.flatMap((b: any, bi: number) =>
-        (b.lines || []).map((ln: any, li: number) => ({
-          id: `b${bi}-l${li}`,
-          type: b.type || "text",
-          pts: (ln.box || []).map((p: any) => [p.x, p.y] as [number, number]),
-          text: ln.text || "",
-          conf: ln.confidence ?? null,
-        }))
-      ) ??
-      (src.lines || []).map((ln, i) => ({
-        id: `l${i}`,
-        type: "text",
-        pts: (ln.box || []).map((p) => [p.x, p.y] as [number, number]),
-        text: ln.text || "",
-        conf: null,
-      }));
+    if (!src || !imgDims) return [];
 
-    // keep only valid quads
-    return lineItems.filter((l) => l.pts.length >= 4);
+    const PARA_TYPES = new Set([
+      "paragraph",
+      "text",
+      "title",
+      "header",
+      "list",
+    ]);
+    const PAD = 6; // px padding around each paragraph box (tweak)
+    const clampW = imgDims.w;
+    const clampH = imgDims.h;
+
+    // Prefer PP-Structure blocks
+    if (src.blocks?.length) {
+      return src.blocks
+        .map((b, bi) => {
+          // collect all line boxes for this block
+          let box: XYXY | null = null;
+          for (const ln of b.lines || []) {
+            const quad = (ln.box || []).map((p) => [p.x, p.y] as XY);
+            if (quad.length >= 4) {
+              const qbox = quadToXYXY(quad);
+              box = box ? mergeXYXY(box, qbox) : qbox;
+            }
+          }
+          // fallback to block.bbox if no line polys
+          if (!box && Array.isArray(b.bbox) && b.bbox.length === 4) {
+            const [x1, y1, x2, y2] = b.bbox as number[];
+            box = [x1, y1, x2, y2];
+          }
+          if (!box) return null;
+
+          // pad & clamp to image
+          const padded = padXYXY(box, PAD, clampW, clampH);
+          const { x, y, w, h } = xyxyToXYWH(padded);
+          const text = (b.lines || [])
+            .map((l) => l.text)
+            .join(" ")
+            .trim();
+          const typ = PARA_TYPES.has(b.type)
+            ? b.type === "text"
+              ? "paragraph"
+              : b.type
+            : b.type;
+
+          return {
+            id: `blk-${bi}`,
+            type: typ || "paragraph",
+            x,
+            y,
+            w,
+            h,
+            text,
+          };
+        })
+        .filter(Boolean) as {
+        id: string;
+        type: string;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        text: string;
+      }[];
+    }
+
+    // Fallback: group plain lines into paragraphs and bbox them
+    const lines = (src.lines || [])
+      .map((ln, i) => ({
+        id: `l${i}`,
+        quad: (ln.box || []).map((p) => [p.x, p.y] as XY),
+        text: ln.text || "",
+      }))
+      .filter((l) => l.quad.length >= 4);
+
+    if (!lines.length) return [];
+
+    const byTop = (q: XY[]) => Math.min(...q.map((p) => p[1]));
+    const byLeft = (q: XY[]) => Math.min(...q.map((p) => p[0]));
+    lines.sort(
+      (a, b) => byTop(a.quad) - byTop(b.quad) || byLeft(a.quad) - byLeft(b.quad)
+    );
+
+    const Y_GAP = 18; // acceptable vertical gap between lines
+    const X_OVERLAP_MIN = 0.25; // horizontal overlap ratio
+
+    const groups: { boxes: XYXY[]; text: string[] }[] = [];
+    const overlapRatio = (a: XYXY, b: XYXY) => {
+      const [ax1, , ax2] = a;
+      const [bx1, , bx2] = b;
+      const ix1 = Math.max(ax1, bx1);
+      const ix2 = Math.min(ax2, bx2);
+      return (
+        Math.max(0, ix2 - ix1) / Math.max(1, Math.min(ax2 - ax1, bx2 - bx1))
+      );
+    };
+
+    for (const ln of lines) {
+      const box = quadToXYXY(ln.quad);
+      const last = groups[groups.length - 1];
+      if (!last) {
+        groups.push({ boxes: [box], text: [ln.text] });
+        continue;
+      }
+      const lastBox = last.boxes[last.boxes.length - 1];
+      const vgap = Math.max(0, box[1] - lastBox[3]); // new top - prev bottom
+      const xOver = overlapRatio(box, lastBox);
+      if (vgap < Y_GAP && xOver >= X_OVERLAP_MIN) {
+        last.boxes.push(box);
+        last.text.push(ln.text);
+      } else {
+        groups.push({ boxes: [box], text: [ln.text] });
+      }
+    }
+
+    return groups.map((g, gi) => {
+      const merged = g.boxes.reduce<XYXY>(
+        (acc, b) => (acc ? mergeXYXY(acc, b) : b),
+        g.boxes[0]
+      );
+      const padded = padXYXY(merged, PAD, clampW, clampH);
+      const { x, y, w, h } = xyxyToXYWH(padded);
+      return {
+        id: `para-${gi}`,
+        type: "paragraph",
+        x,
+        y,
+        w,
+        h,
+        text: g.text.join(" "),
+      };
+    });
+  }, [currentOcr, imgDims]);
+  // -- [END] Grouping lines --
+
+  // -- [START] Build sorted view of blocks
+  const sortedBlocks = useMemo(() => {
+    if (!currentOcr?.blocks?.length) return null;
+    // copy + sort by top Y then left X
+    return [...currentOcr.blocks].sort((a, b) => {
+      const dy = blockTop(a) - blockTop(b);
+      if (Math.abs(dy) > 0) return dy;
+      return blockLeft(a) - blockLeft(b);
+    });
   }, [currentOcr]);
+  // Line level fallback
+
+  // -- [END] Build sorted view of blocks
+
   // ---------- UI ----------
   return (
     <div className="min-h-screen w-full bg-zinc-50 text-zinc-900 dark:bg-black dark:text-zinc-100 flex flex-col">
@@ -412,23 +605,6 @@ export default function Home() {
                     ...s,
                     lineHeight: Number(e.target.value),
                   }))
-                }
-                className="w-full"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs opacity-80">
-                Max Text Width: {style.maxWidth}px
-              </label>
-              <input
-                type="range"
-                min={480}
-                max={960}
-                step={10}
-                value={style.maxWidth}
-                onChange={(e) =>
-                  setStyle((s) => ({ ...s, maxWidth: Number(e.target.value) }))
                 }
                 className="w-full"
               />
@@ -539,48 +715,40 @@ export default function Home() {
                           viewBox={`0 0 ${imgDims.w} ${imgDims.h}`}
                           preserveAspectRatio="none"
                         >
-                          {polys.map((poly) => {
-                            const points = poly.pts
-                              .map(([x, y]: [number, number]) => `${x},${y}`)
-                              .join(" ");
-                            const isHover = hoverId === poly.id;
-                            const c = TYPE_COLORS[poly.type] ?? "#0ea5e9"; // fallback cyan
+                          {rects.map((r) => {
+                            const isHover = hoverId === r.id;
+                            const c = TYPE_COLORS[r.type] ?? "#0ea5e9";
                             return (
-                              <g key={poly.id}>
-                                <polygon
-                                  points={points}
-                                  // light fill so it’s hoverable; increase alpha on hover
-                                  fill={isHover ? `${c}40` : `${c}20`} // hex + alpha (roughly)
+                              <g key={r.id}>
+                                <rect
+                                  x={Math.round(r.x)}
+                                  y={Math.round(r.y)}
+                                  width={Math.round(r.w)}
+                                  height={Math.round(r.h)}
+                                  fill={isHover ? `${c}40` : `${c}20`}
                                   stroke={isHover ? c : `${c}E6`}
                                   strokeWidth={isHover ? 3 : 2}
                                   style={{ cursor: "pointer" }}
-                                  onMouseEnter={() => setHoverId(poly.id)}
+                                  onMouseEnter={() => setHoverId(r.id)}
                                   onMouseLeave={() =>
                                     setHoverId((id) =>
-                                      id === poly.id ? null : id
+                                      id === r.id ? null : id
                                     )
                                   }
-                                  onClick={() => {
-                                    // example: copy text, open a side panel, etc.
-                                    console.log(
-                                      "Clicked text:",
-                                      poly.text,
-                                      "type:",
-                                      poly.type
-                                    );
-                                  }}
+                                  onClick={() =>
+                                    console.log("Paragraph:", r.text)
+                                  }
                                 />
-                                {/* Optional: show a small label at the first point on hover */}
-                                {isHover && poly.pts.length > 0 ? (
+                                {isHover ? (
                                   <text
-                                    x={poly.pts[0][0] + 4}
-                                    y={poly.pts[0][1] - 6}
+                                    x={r.x + 4}
+                                    y={r.y - 6}
                                     fontSize={12}
                                     fill="white"
                                     stroke="black"
                                     strokeWidth={0.75}
                                   >
-                                    {poly.type || "text"}
+                                    {r.type}
                                   </text>
                                 ) : null}
                               </g>
@@ -666,58 +834,52 @@ export default function Home() {
                 maxWidth: style.maxWidth,
               }}
             >
-              {currentOcr ? (
-                currentOcr.blocks?.length ? (
-                  <div className="space-y-3">
-                    {currentOcr.blocks.map((b, i) => {
-                      const text = b.lines.map((l) => l.text).join(" ");
-                      switch (b.type) {
-                        case "title":
-                        case "header":
-                          return (
-                            <h2 key={i} className="text-xl font-bold">
-                              {text}
-                            </h2>
-                          );
-                        case "list":
-                          // very simple heuristic: split per line item
-                          return (
-                            <ul key={i} className="list-disc pl-5 space-y-1">
-                              {b.lines.map((l, li) => (
-                                <li key={li}>{l.text}</li>
-                              ))}
-                            </ul>
-                          );
-                        case "table":
-                          return (
-                            <div key={i} className="italic opacity-80">
-                              [Table detected] {text}
-                            </div>
-                          );
-                        case "figure":
-                          return (
-                            <div key={i} className="italic opacity-80">
-                              [Figure detected] {text}
-                            </div>
-                          );
-                        case "paragraph":
-                        case "text":
-                        default:
-                          return <p key={i}>{text}</p>;
-                      }
-                    })}
-                  </div>
-                ) : (
-                  // fallback: original plain text
-                  <pre className="whitespace-pre-wrap text-sm">
-                    {currentOcr.text}
-                  </pre>
-                )
+              {sortedBlocks && sortedBlocks.length > 0 ? (
+                <div className="space-y-3">
+                  {sortedBlocks.map((b, i) => {
+                    const text = (b.lines ?? [])
+                      .map((l) => l.text)
+                      .join(" ")
+                      .trim();
+                    switch (b.type) {
+                      case "title":
+                      case "header":
+                        return (
+                          <h2 key={i} className="text-xl font-bold">
+                            {text}
+                          </h2>
+                        );
+                      case "list":
+                        return (
+                          <ul key={i} className="list-disc pl-5 space-y-1">
+                            {(b.lines ?? []).map((l, li) => (
+                              <li key={li}>{l.text}</li>
+                            ))}
+                          </ul>
+                        );
+                      case "table":
+                        return (
+                          <div key={i} className="italic opacity-80">
+                            [Table detected] {text}
+                          </div>
+                        );
+                      case "figure":
+                        return (
+                          <div key={i} className="italic opacity-80">
+                            [Figure detected] {text}
+                          </div>
+                        );
+                      case "paragraph":
+                      case "text":
+                      default:
+                        return <p key={i}>{text}</p>;
+                    }
+                  })}
+                </div>
               ) : (
-                <p className="text-sm opacity-60">
-                  (OCR text will appear here once your /api/ocr returns
-                  results.)
-                </p>
+                <div className="text-sm opacity-60">
+                  (No layout blocks to render.)
+                </div>
               )}
             </div>
           </section>
